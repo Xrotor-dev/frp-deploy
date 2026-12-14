@@ -38,7 +38,7 @@ curl -fsSL -o deploy.sh https://raw.githubusercontent.com/Xrotor-dev/frp-deploy/
 
 ## 安装客户端
 
-用 scp / SFTP 下载 `/root/frp-export/frp-clients-<节点名称>.zip`，解压后 `TARGET` 目录放到被访问的电脑，`VISITOR` 目录放到访问的电脑：
+用 scp / SFTP 下载 `/root/<节点名称>/frp-clients-<节点名称>.zip`，解压后 `TARGET` 目录放到被访问的电脑，`VISITOR` 目录放到访问的电脑：
 
 | 系统 | 安装 | 卸载 |
 |------|------|------|
@@ -47,7 +47,7 @@ curl -fsSL -o deploy.sh https://raw.githubusercontent.com/Xrotor-dev/frp-deploy/
 
 - 安装脚本从 GitHub 下载与服务端同版本的 frpc 并校验 SHA256，设为开机自启（Windows 计划任务 / systemd 服务）
 - Windows 先把目录放到固定位置（如 `C:\frpc\<节点名称>`），安装后不要移动
-- 下载完成后删除服务器上的导出目录（含密钥）：`rm -rf /root/frp-export`
+- 下载完成后删除服务器上的导出目录（含密钥）：`rm -rf /root/<节点名称>`
 
 在访问端连接 `127.0.0.1:9969` 即到达被访问端的 TCP 3389。远程桌面：运行 `mstsc`，「计算机」填 `127.0.0.1:9969`。
 
@@ -78,7 +78,7 @@ curl -fsSL -o deploy.sh https://raw.githubusercontent.com/Xrotor-dev/frp-deploy/
 |------|------|
 | frps 配置与证书 | `/etc/frp/` |
 | frps 程序 / 服务 | `/usr/local/bin/frps`、`/etc/systemd/system/frps.service` |
-| 客户端包与部署摘要 | `/root/frp-export/` |
+| 客户端包与部署摘要 | `/root/<节点名称>/` |
 | Linux 客户端 | `/opt/frpc-<节点名称>/` |
 
 ## 常见问题
