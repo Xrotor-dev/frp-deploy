@@ -22,7 +22,9 @@
 #   原则：不执行 apt upgrade；不修改 SSH 与防火墙；密钥只写入本机与导出目录。
 # =============================================================================
 
-EXPORT_ROOT=/root/frp-export
+# 导出目录为 /root/<节点名称>（填写节点名称后设置）；目录内的标记文件表示由本脚本创建，重新部署时可以覆盖
+EXPORT_ROOT=""
+EXPORT_MARK=.frp-deploy-export
 LOCK_FILE=/run/lock/frp-relay-deploy.lock
 GH_REPO=https://github.com/fatedier/frp
 GH_API=https://api.github.com/repos/fatedier/frp
@@ -141,6 +143,12 @@ label_clean() {
 }
 
 label_valid() { [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,38}[A-Za-z0-9])?$ ]]; }
+
+# export_dir_free 节点名称 [上级目录]：<上级目录>/<节点名称>（默认 /root）不存在，或是本脚本先前创建的导出目录
+export_dir_free() {
+    local d=${2:-/root}/$1
+    [[ ! -e $d && ! -L $d ]] || [[ -d $d && ! -L $d && -f $d/$EXPORT_MARK ]]
+}
 
 is_public_v4() {
     python3 - "$1" <<'PY'
@@ -409,13 +417,22 @@ collect_label() {
     step '节点名称'
     h=$(hostnamectl --static 2>/dev/null || hostname 2>/dev/null || true)
     def=$(label_clean "$h")
-    note '节点名称用于客户端的计划任务 / 服务名称与客户端包文件名，'
+    note '节点名称用于导出目录 /root/<节点名称>、客户端的计划任务 / 服务名称与客户端包文件名，'
     note "例如 Windows 计划任务 frpc-${def}-autostart、Linux 服务 frpc-${def}；多台 VPS 的客户端可在同一台电脑上并存。"
     while :; do
         ask LABEL '节点名称（字母、数字、点、连字符，最多 40 位）' "$def"
-        if label_valid "$LABEL"; then break; fi
-        warn '格式不正确：只能包含字母、数字、点、连字符，且首尾须为字母或数字。'
+        if ! label_valid "$LABEL"; then
+            warn '格式不正确：只能包含字母、数字、点、连字符，且首尾须为字母或数字。'
+            continue
+        fi
+        if ! export_dir_free "$LABEL"; then
+            warn "/root/$LABEL 已存在，且不是本脚本的导出目录；请换一个节点名称。"
+            continue
+        fi
+        break
     done
+    EXPORT_ROOT=/root/$LABEL
+    if [[ -d $EXPORT_ROOT ]]; then note "导出目录 $EXPORT_ROOT 已存在（先前部署），同名文件将被覆盖。"; fi
 }
 
 collect_ip() {
@@ -1273,7 +1290,9 @@ export_clients() {
     PHASE='导出客户端'
     out="$EXPORT_ROOT/$(zip_name)"
     tmp="$EXPORT_ROOT/.$(zip_name).tmp"
+    export_dir_free "$LABEL" || die "$EXPORT_ROOT 已被其它程序占用（不是本脚本的导出目录），未写入。"
     install -d -m 700 "$EXPORT_ROOT"
+    printf '由 deploy.sh 创建的导出目录（含密钥）。\n' > "$EXPORT_ROOT/$EXPORT_MARK"
     EXPORTED=1
     rm -f -- "$tmp"
     make_zip "$WORK/frp/stage/clients" "$tmp" || die '生成客户端包失败。'
@@ -1312,6 +1331,14 @@ write_summary_file() {
     chmod 600 "$f"
 }
 
+# 旧版本使用固定的导出目录 /root/frp-export，提示删除（其中的密钥已失效或不再需要）
+legacy_export_note() {
+    if [[ -d /root/frp-export && ! -f /root/frp-export/$EXPORT_MARK ]]; then
+        note '旧版本的导出目录 /root/frp-export 已不再使用（含旧密钥），不需要时请删除：rm -rf /root/frp-export'
+    fi
+    return 0
+}
+
 # ----------------------------------------------------------------- 卸载 ----
 uninstall() {
     local unit=/etc/systemd/system/frps.service
@@ -1326,7 +1353,12 @@ uninstall() {
     rm -rf -- /etc/frp
     if getent passwd frp >/dev/null; then userdel frp 2>/dev/null || warn '删除系统账户 frp 失败，可稍后手动执行 userdel frp。'; fi
     ok 'frps 已卸载。'
-    if [[ -d $EXPORT_ROOT ]]; then note "导出目录 $EXPORT_ROOT 仍在（含密钥），不需要时请删除：rm -rf $EXPORT_ROOT"; fi
+    local m
+    for m in /root/*/"$EXPORT_MARK"; do
+        [[ -f $m ]] || continue
+        note "导出目录 ${m%/*} 仍在（含密钥），不需要时请删除：rm -rf ${m%/*}"
+    done
+    legacy_export_note
     note '两端客户端请各自卸载：Windows 运行 uninstall.bat；Linux 执行 sudo bash install.sh --uninstall。'
 }
 
@@ -1448,7 +1480,12 @@ PY
     ! is_public_v4 10.0.0.1 || die '自检异常：私有地址被当成公网地址。'
     ! is_public_v4 100.64.0.1 || die '自检异常：CGNAT 地址被当成公网地址。'
     is_public_v4 8.8.8.8 || die '自检异常：公网地址校验失败。'
-    ok '自检通过：证书、frps / frpc 配置（STCP 纯中转）、Windows / Linux 客户端安装脚本、客户端包与输入校验。'
+    install -d "$WORK/root/mine" "$WORK/root/other"
+    : > "$WORK/root/mine/$EXPORT_MARK"
+    export_dir_free new "$WORK/root" || die '自检异常：不存在的导出目录被拒绝。'
+    export_dir_free mine "$WORK/root" || die '自检异常：本脚本的导出目录被拒绝。'
+    ! export_dir_free other "$WORK/root" || die '自检异常：其它程序的目录被当成导出目录。'
+    ok '自检通过：证书、frps / frpc 配置（STCP 纯中转）、Windows / Linux 客户端安装脚本、客户端包、导出目录与输入校验。'
     printf '自检不修改系统，不访问网络；部署时还会用 frp 官方程序校验配置（frps / frpc verify）。\n'
 }
 
@@ -1503,6 +1540,7 @@ main() {
     PHASE='完成'
     banner '部署完成'
     cat "$EXPORT_ROOT/部署摘要.txt"
+    legacy_export_note
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
