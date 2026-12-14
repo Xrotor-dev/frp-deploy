@@ -19,13 +19,16 @@
 #       bash deploy.sh --self-test   只在临时目录生成配置并自检，不修改系统
 #       bash deploy.sh --help
 #
-#   原则：不执行 apt upgrade；不修改 SSH 与防火墙；密钥只写入本机与导出目录。
+#   原则：不执行 apt upgrade；不修改 SSH；本机 UFW 已启用时只放行 frps 的端口；
+#         密钥只写入本机与导出目录。
 # =============================================================================
 
 # 导出目录为 /root/<节点名称>（填写节点名称后设置）；目录内的标记文件表示由本脚本创建，重新部署时可以覆盖
 EXPORT_ROOT=""
 EXPORT_MARK=.frp-deploy-export
 LOCK_FILE=/run/lock/frp-relay-deploy.lock
+# 本脚本添加的 UFW 规则带此注释，重新部署与卸载时按它删除
+UFW_TAG=frp-deploy
 GH_REPO=https://github.com/fatedier/frp
 GH_API=https://api.github.com/repos/fatedier/frp
 FRP_MIN_VERSION=0.52.0
@@ -37,43 +40,49 @@ CLIENT_ASSETS=(windows_amd64.zip windows_arm64.zip linux_amd64.tar.gz linux_arm6
 shopt -u patsub_replacement 2>/dev/null || true
 
 # ---------------------------------------------------------------- 全局状态 ----
-WORK=""; PHASE='初始化'; STEP_NO=0; EXPORTED=0
+WORK=""; PHASE='初始化'; EXPORTED=0
 ARCH=""; OS_NAME=""; SERVER_IP=""; LABEL=""; EXISTING=0
 FRP_VERSION=""
 FRPS_PORT=0; FRP_WEB=0; FRP_WEB_PORT=0; FRP_WEB_USER=""; FRP_WEB_PASSWORD=""
 FRP_TARGET_PORT=0; FRP_VISITOR_PORT=0; FRP_CERT_DAYS=3650
 FRP_TOKEN=""; FRP_STCP_KEY=""; KEYS_DESC='随机生成'
+UFW_OPENED=""
 declare -A CLIENT_SHA=()
 APT_OPTS=(-q -o DPkg::Lock::Timeout=600 -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
 CURL_OPTS=(-fL --retry 3 --retry-delay 2 --connect-timeout 15 --proto '=https' --proto-redir '=https' -A 'frp-relay-deploy')
 
 # ----------------------------------------------------------------- 输出交互 ----
-# 颜色约定：问题（需要输入）黄色；分段标题青色；完成绿色；注意紫色；错误红色。
-C_Q=$'\033[1;33m'; C_0=$'\033[0m'
+# 输出风格：[信息] 蓝、[完成] 绿、[注意] 黄、[错误] 红；「==> 标题」为步骤；「? 」开头为需要输入
+RED=$'\033[0;31m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'
+BLUE=$'\033[0;34m'; BOLD=$'\033[1m'; NC=$'\033[0m'
 LINE='------------------------------------------------------------'
-banner() { printf '\n\033[1;36m%s\n  %s\n%s\033[0m\n' "${LINE//-/=}" "$*" "${LINE//-/=}"; }
-title() { printf '\n\033[1;36m%s\n  %s\n%s\033[0m\n' "$LINE" "$*" "$LINE"; }
-step()  { STEP_NO=$((STEP_NO + 1)); title "第 ${STEP_NO} 步：$*"; }
-sub()   { printf '\n\033[1;36m[%s]\033[0m\n' "$*"; }
-note()  { printf '[信息] %s\n' "$*"; }
+banner() { printf '\n%s%s==\n   %s\n%s==%s\n' "$BOLD" "${LINE//-/=}" "$*" "${LINE//-/=}" "$NC"; }
+step()  { printf '\n%s==> %s%s\n' "$BLUE$BOLD" "$*" "$NC"; }
+sub()   { printf '\n  %s：\n' "$*"; }
+# hint 文本：步骤内的说明（缩进两格，不带标签）
+hint()  { printf '  %s\n' "$*"; }
+note()  { printf '%s %s\n' "${BLUE}[信息]${NC}" "$*"; }
+# 摘要框：frame_open 标题 [颜色]、frame_close [颜色]
+frame_open()  { printf '\n%s==================== %s ====================%s\n' "${2:-$BOLD}" "$1" "$NC"; }
+frame_close() { printf '%s==================================================%s\n' "${1:-$BOLD}" "$NC"; }
 recommend() {
     local l
-    printf '\033[36m[推荐]\033[0m %s\n' "$1"; shift
+    printf '%s %s\n' "${BLUE}[推荐]${NC}" "$1"; shift
     for l in "$@"; do printf '       %s\n' "$l"; done
 }
-ok()    { printf '\033[1;32m[完成]\033[0m %s\n' "$*"; }
-warn()  { printf '\033[1;35m[注意]\033[0m %s\n' "$*" >&2; }
-die()   { printf '\n\033[1;31m[错误]\033[0m %s\n' "$*" >&2; exit 1; }
+ok()    { printf '%s %s\n' "${GREEN}[完成]${NC}" "$*"; }
+warn()  { printf '%s %s\n' "${YELLOW}[注意]${NC}" "$*" >&2; }
+die()   { printf '%s %s\n' "${RED}[错误]${NC}" "$*" >&2; exit 1; }
 
 read_q() {
     local __dest=$1 __prompt=$2
-    IFS= read -r -p "${C_Q}${__prompt}${C_0}" "$__dest" || die '输入已中断。'
+    IFS= read -r -p "$BOLD?$NC ${__prompt}" "$__dest" || die '输入已中断。'
 }
 
 ask() {
     local __dest=$1 __prompt=$2 __default=${3-} __reply
     if [[ -n $__default ]]; then
-        read_q __reply "$__prompt [$__default]: "
+        read_q __reply "$__prompt [默认: $__default]: "
     else
         read_q __reply "$__prompt: "
     fi
@@ -91,7 +100,7 @@ yesno() {
         case ${__reply:-$__default} in
             y|Y|yes|YES|是) return 0 ;;
             n|N|no|NO|否) return 1 ;;
-            *) printf '请输入 y 或 n。\n' ;;
+            *) warn '请输入 y 或 n' ;;
         esac
     done
 }
@@ -104,7 +113,7 @@ ask_int() {
             printf -v "$__dest" '%s' "$((10#$__value))"
             return 0
         fi
-        printf '请输入 %s～%s 之间的整数。\n' "$__min" "$__max"
+        warn "请输入 ${__min}～${__max} 之间的整数"
     done
 }
 
@@ -128,9 +137,10 @@ ask_secret() {
 
 ver_ge() { [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1)" == "$2" ]]; }
 
-# 节点名称派生的名字：多台 VPS 的客户端可在同一台电脑上并存
-task_name()    { printf 'frpc-%s-autostart' "$LABEL"; }
-service_name() { printf 'frpc-%s' "$LABEL"; }
+# 节点名称与角色派生的名字（task_name / service_name TARGET|VISITOR）：
+# 多台 VPS 的客户端、同一 VPS 的 TARGET 与 VISITOR 都可在同一台电脑上并存
+task_name()    { printf 'frpc-%s-%s-autostart' "$LABEL" "${1,,}"; }
+service_name() { printf 'frpc-%s-%s' "$LABEL" "${1,,}"; }
 zip_name()     { printf 'frp-clients-%s.zip' "$LABEL"; }
 
 # label_clean 文本：转成只含字母、数字、点、连字符的节点名称
@@ -192,7 +202,7 @@ ask_port() {
 }
 
 firewall_text() {
-    printf '主机商防火墙 / 安全组需放行的入站规则：\n'
+    printf '  主机商防火墙 / 安全组需放行的入站规则：\n'
     printf '  TCP %-6s 必须：frps 服务端口（两端客户端都连接它）\n' "$FRPS_PORT"
     if (( FRP_WEB )); then
         printf '  TCP %-6s 可选：frp WebUI（建议只对自己的 IP 放行）\n' "$FRP_WEB_PORT"
@@ -204,13 +214,53 @@ firewall_text() {
 detect_local_firewall() {
     local u
     local -a active=()
-    for u in ufw firewalld nftables; do
+    if ufw_active; then
+        note "本机 UFW 已启用：部署时自动放行 $(ufw_ports_text)。"
+    fi
+    for u in firewalld nftables; do
         if systemctl is-active --quiet "$u.service" 2>/dev/null; then active+=("$u"); fi
     done
     if (( ${#active[@]} )); then
-        warn "本机防火墙 ${active[*]} 正在运行，请确认上述端口已放行（本脚本不修改本机防火墙）。"
+        warn "本机防火墙 ${active[*]} 正在运行，请确认上述端口已放行（本脚本只自动处理 UFW）。"
     fi
     return 0
+}
+
+ufw_active() { command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; }
+
+# 需要在本机 UFW 放行的端口（ufw 写法：端口/协议）
+ufw_ports() {
+    printf '%s/tcp\n' "$FRPS_PORT"
+    if (( FRP_WEB )); then printf '%s/tcp\n' "$FRP_WEB_PORT"; fi
+}
+
+ufw_ports_text() {
+    local t="TCP $FRPS_PORT"
+    if (( FRP_WEB )); then t+="、$FRP_WEB_PORT"; fi
+    printf '%s' "$t"
+}
+
+# 删除本脚本先前添加的 UFW 规则（按注释识别；UFW 未启用时同样有效）。输出删除的条数
+ufw_remove_ours() {
+    local rule n=0
+    if ! command -v ufw >/dev/null 2>&1; then printf '0'; return 0; fi
+    while read -r rule; do
+        if ufw delete allow "$rule" >/dev/null 2>&1; then n=$((n + 1)); fi
+    done < <(ufw show added 2>/dev/null | sed -nE "s/^ufw allow ([0-9]+\/(tcp|udp)) comment '${UFW_TAG}'$/\1/p")
+    printf '%s' "$n"
+}
+
+# UFW 已启用时放行 frps 的端口；先删除本脚本以前添加的规则，端口变化后不留旧规则
+setup_ufw() {
+    local p
+    if ! ufw_active; then return 0; fi
+    PHASE='放行 UFW 端口'
+    ufw_remove_ours >/dev/null
+    while read -r p; do
+        ufw allow "$p" comment "$UFW_TAG" >/dev/null
+    done < <(ufw_ports)
+    UFW_OPENED=$(ufw_ports_text)
+    ok "本机 UFW 已放行：$UFW_OPENED"
 }
 
 # ------------------------------------------------------------------ 清理 ----
@@ -224,7 +274,7 @@ on_exit() {
 }
 
 fail_trap() {
-    printf '\n\033[1;31m[错误]\033[0m 阶段「%s」在脚本第 %s 行出错（状态码 %s）。\n' "$PHASE" "$2" "$1" >&2
+    printf '%s 阶段「%s」在脚本第 %s 行出错（状态码 %s）。\n' "${RED}[错误]${NC}" "$PHASE" "$2" "$1" >&2
     printf '（为避免泄露密钥，不显示出错命令；请查看上方输出。）\n' >&2
     exit "$1"
 }
@@ -417,8 +467,8 @@ collect_label() {
     step '节点名称'
     h=$(hostnamectl --static 2>/dev/null || hostname 2>/dev/null || true)
     def=$(label_clean "$h")
-    note '节点名称用于导出目录 /root/<节点名称>、客户端的计划任务 / 服务名称与客户端包文件名，'
-    note "例如 Windows 计划任务 frpc-${def}-autostart、Linux 服务 frpc-${def}；多台 VPS 的客户端可在同一台电脑上并存。"
+    hint "节点名称用于导出目录 /root/<节点名称>、客户端包文件名和客户端的计划任务 / 服务名称（例如 frpc-${def}-target）。"
+    hint '多台 VPS 使用不同的节点名称，客户端可在同一台电脑上并存。'
     while :; do
         ask LABEL '节点名称（字母、数字、点、连字符，最多 40 位）' "$def"
         if ! label_valid "$LABEL"; then
@@ -445,9 +495,10 @@ collect_ip() {
         note "网卡上找到公网地址：$cand"
     else
         note '网卡上无公网 IPv4（1:1 NAT），查询出口地址。'
-        for url in https://api.ipify.org https://ipv4.icanhazip.com; do
-            v=$(curl --noproxy '*' -4 -fsS --connect-timeout 5 --max-time 10 "$url" 2>/dev/null || true)
-            v=${v//[$'\r\n ']/}
+        # 多个来源依次尝试；4.ipw.cn、myip.ipip.net 在中国大陆可用
+        for url in https://api.ipify.org https://4.ipw.cn https://myip.ipip.net https://ipv4.icanhazip.com; do
+            v=$(curl --noproxy '*' -4 -fsS --connect-timeout 3 --max-time 5 "$url" 2>/dev/null \
+                | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1 || true)
             if [[ -n $v ]] && is_public_v4 "$v"; then cand=$v; break; fi
         done
         if [[ -n $cand ]]; then note "查询结果：$cand"; else warn '查询失败，请手动输入。'; fi
@@ -470,7 +521,11 @@ collect_version() {
         warn '无法从 GitHub 查询最新版本，请检查本机能否访问 github.com（也可手动输入版本号）。'
     fi
     while :; do
-        ask FRP_VERSION 'frp 版本号（回车使用最新版本）' "$latest"
+        if [[ -n $latest ]]; then
+            ask FRP_VERSION 'frp 版本号（回车使用最新版本）' "$latest"
+        else
+            ask FRP_VERSION 'frp 版本号（例如 0.72.1）' ''
+        fi
         FRP_VERSION=${FRP_VERSION#v}
         if [[ ! $FRP_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             warn '格式应为 主版本.次版本.修订号，例如 0.72.1。'
@@ -513,9 +568,10 @@ collect_ports() {
 
 collect_relay() {
     step '中转的服务'
-    note 'TARGET（被访问端）把本机的一个 TCP 端口经 VPS 中转给 VISITOR（访问端）；'
-    note 'VISITOR 在本机 127.0.0.1 上监听，连接它即经 VPS 到达 TARGET。'
-    ask_port FRP_TARGET_PORT 'TARGET 共享的本机端口（远程桌面 3389、SSH 22 等）' 3389 local
+    hint 'TARGET（被访问端）把本机的一个 TCP 端口经 VPS 中转给 VISITOR（访问端）。'
+    hint 'VISITOR 在本机 127.0.0.1 上监听，连接它即经 VPS 到达 TARGET。'
+    hint '共享远程桌面填 3389，共享 SSH 填 22。'
+    ask_port FRP_TARGET_PORT 'TARGET 共享的本机端口' 3389 local
     ask_port FRP_VISITOR_PORT 'VISITOR 本机监听端口' 9969 local
 }
 
@@ -530,8 +586,8 @@ collect_keys() {
         return 0
     fi
     ask_int FRP_CERT_DAYS 'frp TLS 证书有效天数' 3650 30 36500
-    ask_secret FRP_TOKEN 'frps 认证 Token（两端客户端登录 VPS 用）'
-    ask_secret FRP_STCP_KEY 'STCP 访问密钥（VISITOR 访问 TARGET 用）'
+    ask_secret FRP_TOKEN 'frps 认证 Token'
+    ask_secret FRP_STCP_KEY 'STCP 访问密钥'
     while [[ $FRP_STCP_KEY == "$FRP_TOKEN" ]]; do
         warn '访问密钥不能与 Token 相同。'
         ask_secret FRP_STCP_KEY 'STCP 访问密钥'
@@ -541,18 +597,18 @@ collect_keys() {
 
 show_summary() {
     local web_desc='不启用'
-    step '确认部署内容'
+    frame_open '配置摘要'
     if (( FRP_WEB )); then web_desc="TCP $FRP_WEB_PORT（用户 $FRP_WEB_USER）"; fi
-    printf '  节点名称：%s（Windows 计划任务 %s / Linux 服务 %s）\n' "$LABEL" "$(task_name)" "$(service_name)"
-    printf '  公网 IPv4：%s\n' "$SERVER_IP"
-    printf '  frp 版本：%s（GitHub 官方 Releases，SHA256 校验；客户端安装时同样从 GitHub 下载）\n' "$FRP_VERSION"
-    printf '  frps：TCP %s（强制 TLS）；WebUI：%s\n' "$FRPS_PORT" "$web_desc"
-    printf '  中转：TARGET 本机 TCP %s ⇄ VPS（STCP，不打洞）⇄ VISITOR 本机 127.0.0.1:%s\n' "$FRP_TARGET_PORT" "$FRP_VISITOR_PORT"
-    printf '  证书：%s 天；密钥：%s\n' "$FRP_CERT_DAYS" "$KEYS_DESC"
-    if (( EXISTING )); then printf '  重新部署：覆盖现有 frps 配置，旧客户端包失效\n'; fi
-    printf '\n%s\n' "$LINE"
+    printf '  节点名称     : %s（Windows 计划任务 %s 等 / Linux 服务 %s 等）\n' "$LABEL" "$(task_name TARGET)" "$(service_name TARGET)"
+    printf '  公网 IPv4    : %s\n' "$SERVER_IP"
+    printf '  frp 版本     : %s（GitHub 官方 Releases，SHA256 校验；客户端安装时同样从 GitHub 下载）\n' "$FRP_VERSION"
+    printf '  frps         : TCP %s（强制 TLS）；WebUI：%s\n' "$FRPS_PORT" "$web_desc"
+    printf '  中转         : TARGET 本机 TCP %s ⇄ VPS（STCP，不打洞）⇄ VISITOR 本机 127.0.0.1:%s\n' "$FRP_TARGET_PORT" "$FRP_VISITOR_PORT"
+    printf '  证书         : %s 天；密钥：%s\n' "$FRP_CERT_DAYS" "$KEYS_DESC"
+    if (( EXISTING )); then printf '  重新部署     : 覆盖现有 frps 配置，旧客户端包失效\n'; fi
+    frame_close
+    printf '\n'
     firewall_text
-    printf '%s\n' "$LINE"
     detect_local_firewall
 }
 
@@ -945,9 +1001,10 @@ sha_of() {
     esac
 }
 
-ok()   { printf '\033[1;32m[完成]\033[0m %s\n' "$*"; }
-note() { printf '[信息] %s\n' "$*"; }
-die()  { printf '\033[1;31m[错误]\033[0m %s\n' "$*" >&2; exit 1; }
+ok()   { printf '\033[0;32m[完成]\033[0m %s\n' "$*"; }
+note() { printf '\033[0;34m[信息]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[注意]\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[0;31m[错误]\033[0m %s\n' "$*" >&2; exit 1; }
 
 [[ $EUID -eq 0 ]] || die '请用 root 运行：sudo bash install.sh'
 [[ -d /run/systemd/system ]] || die '需要由 systemd 管理的系统。'
@@ -996,7 +1053,7 @@ else
         else
             printf '下载失败，请检查本机能否访问 github.com。\n' >&2
         fi
-        read -r -p '重试？[Y/n] ' reply || reply=n
+        read -r -p $'\033[1m?\033[0m 重试？ [Y/n]: ' reply || reply=n
         if [[ $reply =~ ^[nN] ]]; then die '已取消。'; fi
     done
     ok 'SHA256 校验通过'
@@ -1069,7 +1126,7 @@ EOF
 # client_doc TARGET|VISITOR：客户端目录中的 使用说明.txt
 client_doc() {
     local role=$1 task service
-    task=$(task_name); service=$(service_name)
+    task=$(task_name "$role"); service=$(service_name "$role")
     if [[ $role == TARGET ]]; then
         cat <<EOF
 frp 客户端 —— 被访问端（TARGET）
@@ -1093,7 +1150,7 @@ EOF
 frp 版本：${FRP_VERSION}（安装时从 GitHub 官方 Releases 在线下载，并校验官方 SHA256）
 
 【Windows】
-1. 把整个文件夹放到固定位置，例如 C:\frpc\\${LABEL}（安装后不要移动或删除）。
+1. 把整个文件夹放到固定位置，例如 C:\frpc\\${LABEL}-${role,,}（安装后不要移动或删除）。
 2. 双击 run.bat，在授权窗口中选择「是」。脚本会：
    - 从 github.com 下载 frpc.exe 并校验 SHA256（本目录已有同版本时跳过）；
    - 创建开机自启计划任务「${task}」，以 LocalService 身份在后台运行。
@@ -1130,7 +1187,7 @@ build_frp_files() {
         if [[ $r == VISITOR ]] && (( FRP_VISITOR_PORT < 1024 )); then low=1; fi
         frpc_toml "$r" > "$d/frpc.toml"
         fill "$(tpl_install_ps1)" \
-            TASK_NAME "$(task_name)" \
+            TASK_NAME "$(task_name "$r")" \
             TASK_DESC "frpc ${r}：服务器 ${LABEL}（${SERVER_IP}:${FRPS_PORT}），由 deploy.sh 创建" \
             VERSION "$FRP_VERSION" \
             SHA_WINDOWS_AMD64 "${CLIENT_SHA[windows_amd64]-}" \
@@ -1139,7 +1196,7 @@ build_frp_files() {
         tpl_run_bat | win_text "$d/run.bat"
         tpl_uninstall_bat | win_text "$d/uninstall.bat"
         fill "$(tpl_install_sh)" \
-            ROLE "$r" VERSION "$FRP_VERSION" SERVICE "$(service_name)" LOW_PORT "$low" \
+            ROLE "$r" VERSION "$FRP_VERSION" SERVICE "$(service_name "$r")" LOW_PORT "$low" \
             DESC "frpc ${r} for ${LABEL} (${SERVER_IP}:${FRPS_PORT}) (deploy.sh)" \
             SHA_LINUX_AMD64 "${CLIENT_SHA[linux_amd64]-}" \
             SHA_LINUX_ARM64 "${CLIENT_SHA[linux_arm64]-}" \
@@ -1186,7 +1243,7 @@ load_client_sha() {
 stage_frp() {
     local dir=$WORK/frp asset top b r
     PHASE='下载并校验 frp'
-    title '下载并校验 frp（GitHub 官方 Releases）'
+    step '下载并校验 frp（GitHub 官方 Releases）'
     install -d -m 700 "$dir" "$dir/bin"
     asset="frp_${FRP_VERSION}_linux_${ARCH}.tar.gz"
     note "下载 $asset"
@@ -1261,7 +1318,7 @@ wait_tls() {
 
 install_frps() {
     PHASE='安装 frps'
-    title '安装 frp 服务端'
+    step '安装 frp 服务端'
     ensure_system_user frp
     if systemctl is-active --quiet frps.service 2>/dev/null; then
         note '停止现有的 frps'
@@ -1306,24 +1363,28 @@ write_summary_file() {
     {
         printf '部署摘要（%s）\n' "$(date '+%Y-%m-%d %H:%M:%S')"
         printf '==================================================\n'
-        printf '节点名称：%s\n' "$LABEL"
-        printf '公网 IPv4：%s\n' "$SERVER_IP"
+        printf '  节点名称     : %s\n' "$LABEL"
+        printf '  公网 IPv4    : %s\n' "$SERVER_IP"
         printf '\n[frp %s] 服务状态：%s\n' "$FRP_VERSION" "$(systemctl is-active frps.service 2>/dev/null || true)"
-        printf '  服务端口：%s:%s（TCP，强制 TLS）\n' "$SERVER_IP" "$FRPS_PORT"
+        printf '  服务端口     : %s:%s（TCP，强制 TLS）\n' "$SERVER_IP" "$FRPS_PORT"
         if (( FRP_WEB )); then
-            printf '  WebUI：https://%s:%s  用户名：%s  密码：%s\n' "$SERVER_IP" "$FRP_WEB_PORT" "$FRP_WEB_USER" "$FRP_WEB_PASSWORD"
-            printf '         证书由私有 CA 签发，浏览器会提示不受信任；可导入客户端包中的 ca.crt。\n'
+            printf '  WebUI        : https://%s:%s；用户名：%s；密码：%s\n' "$SERVER_IP" "$FRP_WEB_PORT" "$FRP_WEB_USER" "$FRP_WEB_PASSWORD"
+            printf '                 证书由私有 CA 签发，浏览器会提示不受信任；可导入客户端包中的 ca.crt。\n'
         fi
-        printf '  中转：TARGET 本机 TCP %s → VPS（STCP）→ VISITOR 本机 127.0.0.1:%s\n' "$FRP_TARGET_PORT" "$FRP_VISITOR_PORT"
-        printf '  客户端包：%s/%s\n' "$EXPORT_ROOT" "$(zip_name)"
-        printf '  服务端日志：journalctl -u frps -f\n\n'
+        printf '  中转         : TARGET 本机 TCP %s → VPS（STCP）→ VISITOR 本机 127.0.0.1:%s\n' "$FRP_TARGET_PORT" "$FRP_VISITOR_PORT"
+        printf '  客户端包     : %s/%s\n' "$EXPORT_ROOT" "$(zip_name)"
+        printf '  服务端日志   : journalctl -u frps -f\n'
+        if [[ -n $UFW_OPENED ]]; then printf '  本机 UFW     : 已放行 %s\n' "$UFW_OPENED"; fi
+        printf '\n'
         firewall_text
         printf '\n下一步：\n'
         printf '  %d. 在主机商防火墙 / 安全组按上表放行入站端口。\n' "$((n++))"
         printf '  %d. 用 scp / SFTP / WinSCP 下载 %s/%s。\n' "$((n++))" "$EXPORT_ROOT" "$(zip_name)"
         printf '  %d. 解压后，TARGET 目录放到被访问的电脑，VISITOR 目录放到访问的电脑：\n' "$((n++))"
-        printf '       Windows：双击 run.bat（从 GitHub 下载 frpc.exe，创建开机自启计划任务 %s）\n' "$(task_name)"
-        printf '       Linux：sudo bash install.sh（从 GitHub 下载 frpc，安装为服务 %s）\n' "$(service_name)"
+        printf '       Windows : 双击 run.bat（从 GitHub 下载 frpc.exe，创建开机自启计划任务 %s / %s）\n' \
+            "$(task_name TARGET)" "$(task_name VISITOR)"
+        printf '       Linux   : sudo bash install.sh（从 GitHub 下载 frpc，安装为服务 %s / %s）\n' \
+            "$(service_name TARGET)" "$(service_name VISITOR)"
         printf '     两端电脑安装时都需要能访问 github.com。\n'
         printf '  %d. 在访问端连接 127.0.0.1:%s（远程桌面「计算机」填 127.0.0.1:%s）。\n' "$((n++))" "$FRP_VISITOR_PORT" "$FRP_VISITOR_PORT"
         printf '  %d. %s 含密钥，下载后删除：rm -rf %s\n' "$((n++))" "$EXPORT_ROOT" "$EXPORT_ROOT"
@@ -1345,13 +1406,14 @@ uninstall() {
     set -Eeuo pipefail
     preflight
     [[ -f $unit ]] && grep -qF "$UNIT_DESC" "$unit" || die '没有找到本脚本部署的 frps。'
-    yesno '卸载 frps（停止服务，删除 /usr/local/bin/frps、/etc/frp 与系统账户 frp）？' n || { note '已取消。'; exit 0; }
+    yesno '卸载 frps（停止服务，删除 /usr/local/bin/frps、/etc/frp、系统账户 frp 与本脚本添加的 UFW 规则）？' n || { note '已取消。'; exit 0; }
     systemctl disable --now frps.service >/dev/null 2>&1 || true
     rm -f -- "$unit"
     systemctl daemon-reload
     rm -f -- /usr/local/bin/frps
     rm -rf -- /etc/frp
     if getent passwd frp >/dev/null; then userdel frp 2>/dev/null || warn '删除系统账户 frp 失败，可稍后手动执行 userdel frp。'; fi
+    if [[ $(ufw_remove_ours) != 0 ]]; then ok '已删除本脚本添加的 UFW 规则。'; fi
     ok 'frps 已卸载。'
     local m
     for m in /root/*/"$EXPORT_MARK"; do
@@ -1394,15 +1456,15 @@ self_test() {
             [[ -s $WORK/frp/stage/clients/$r/$f ]] || die "自检异常：缺少 $r/$f"
         done
         bash -n "$WORK/frp/stage/clients/$r/install.sh" || die "自检异常：$r/install.sh 语法错误。"
-        grep -qF "\$TaskName = 'frpc-test-server-autostart'" "$WORK/frp/stage/clients/$r/install-task.ps1" \
+        grep -qF "\$TaskName = 'frpc-test-server-${r,,}-autostart'" "$WORK/frp/stage/clients/$r/install-task.ps1" \
             || die "自检异常：$r/install-task.ps1 计划任务名称不正确。"
         grep -qF "'amd64' = '${CLIENT_SHA[windows_amd64]}'" "$WORK/frp/stage/clients/$r/install-task.ps1" \
             || die "自检异常：$r/install-task.ps1 缺少 SHA256。"
-        grep -qF "SERVICE='frpc-test-server'" "$WORK/frp/stage/clients/$r/install.sh" \
+        grep -qF "SERVICE='frpc-test-server-${r,,}'" "$WORK/frp/stage/clients/$r/install.sh" \
             || die "自检异常：$r/install.sh 服务名称不正确。"
-        grep -qF "frpc-test-server-autostart" "$WORK/frp/stage/clients/$r/使用说明.txt" \
+        grep -qF "frpc-test-server-${r,,}-autostart" "$WORK/frp/stage/clients/$r/使用说明.txt" \
             || die "自检异常：$r/使用说明.txt 未写入计划任务名称。"
-        grep -qF 'C:\frpc\test-server' "$WORK/frp/stage/clients/$r/使用说明.txt" \
+        grep -qF "C:\\frpc\\test-server-${r,,}" "$WORK/frp/stage/clients/$r/使用说明.txt" \
             || die "自检异常：$r/使用说明.txt 中的 Windows 路径不正确。"
     done
 
@@ -1513,7 +1575,7 @@ main() {
 
     banner 'frp 纯中转（STCP）一键部署'
 
-    title '准备工作'
+    step '准备工作'
     note "系统：${OS_NAME:-未知} / $ARCH"
     detect_existing
     ensure_deps
@@ -1534,12 +1596,14 @@ main() {
 
     stage_frp
     install_frps
+    setup_ufw
     export_clients
     write_summary_file
 
     PHASE='完成'
-    banner '部署完成'
-    cat "$EXPORT_ROOT/部署摘要.txt"
+    frame_open '部署完成' "$GREEN$BOLD"
+    tail -n +3 "$EXPORT_ROOT/部署摘要.txt"
+    frame_close "$GREEN$BOLD"
     legacy_export_note
 }
 
