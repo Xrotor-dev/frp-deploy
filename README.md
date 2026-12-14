@@ -33,7 +33,7 @@ curl -fsSL -o deploy.sh https://raw.githubusercontent.com/Xrotor-dev/frp-deploy/
 | TCP 7500 | frps 服务端口（必须） |
 | TCP 8000 | WebUI（HTTPS，可选），建议只对自己的 IP 放行 |
 
-- 在服务商的云防火墙 / 安全组放行；用 server-hardening 启用了 UFW 时，还需执行 `ufw allow 7500/tcp`
+- 在服务商的云防火墙 / 安全组放行；本机 UFW 已启用时，脚本自动放行（规则注释 `frp-deploy`，卸载时删除）
 - 不需要放行其它端口：3389、9969 都是客户端电脑的本机端口，VPS 上不开放映射端口
 
 ## 安装客户端
@@ -45,8 +45,8 @@ curl -fsSL -o deploy.sh https://raw.githubusercontent.com/Xrotor-dev/frp-deploy/
 | Windows | 双击 `run.bat` | 双击 `uninstall.bat` |
 | Linux（systemd） | `sudo bash install.sh` | `sudo bash install.sh --uninstall` |
 
-- 安装脚本从 GitHub 下载与服务端同版本的 frpc 并校验 SHA256，设为开机自启（Windows 计划任务 / systemd 服务）
-- Windows 先把目录放到固定位置（如 `C:\frpc\<节点名称>`），安装后不要移动
+- 安装脚本从 GitHub 下载与服务端同版本的 frpc 并校验 SHA256，设为开机自启：Windows 计划任务 `frpc-<节点名称>-target-autostart`、Linux 服务 `frpc-<节点名称>-target`（VISITOR 为 `-visitor`）
+- Windows 先把目录放到固定位置（如 `C:\frpc\<节点名称>-target`），安装后不要移动
 - 下载完成后删除服务器上的导出目录（含密钥）：`rm -rf /root/<节点名称>`
 
 在访问端连接 `127.0.0.1:9969` 即到达被访问端的 TCP 3389。远程桌面：运行 `mstsc`，「计算机」填 `127.0.0.1:9969`。
@@ -59,7 +59,7 @@ curl -fsSL -o deploy.sh https://raw.githubusercontent.com/Xrotor-dev/frp-deploy/
 | `bash deploy.sh --uninstall` | 卸载 frps |
 | `bash deploy.sh --self-test` | 只在临时目录生成配置并自检，不修改系统 |
 | `journalctl -u frps -f` | VPS 日志 |
-| `journalctl -u frpc-<节点名称> -f` | Linux 客户端日志 |
+| `journalctl -u frpc-<节点名称>-target -f` | Linux 客户端日志（VISITOR 为 `-visitor`） |
 
 ## 中转更多端口
 
@@ -79,11 +79,11 @@ curl -fsSL -o deploy.sh https://raw.githubusercontent.com/Xrotor-dev/frp-deploy/
 | frps 配置与证书 | `/etc/frp/` |
 | frps 程序 / 服务 | `/usr/local/bin/frps`、`/etc/systemd/system/frps.service` |
 | 客户端包与部署摘要 | `/root/<节点名称>/` |
-| Linux 客户端 | `/opt/frpc-<节点名称>/` |
+| Linux 客户端 | `/opt/frpc-<节点名称>-target/`（VISITOR 为 `-visitor`） |
 
 ## 常见问题
 
-**客户端连不上**：确认云防火墙与 UFW 已放行 7500。客户端日志出现 `login to server success` 即已连上 VPS。Windows 可先运行 `uninstall.bat`，在目录中执行 `frpc.exe -c frpc.toml` 查看实时日志，排查后重新运行 `run.bat`。
+**客户端连不上**：确认云防火墙已放行 7500（本机 UFW 由脚本放行，可用 `ufw status` 查看）。客户端日志出现 `login to server success` 即已连上 VPS。Windows 可先运行 `uninstall.bat`，在目录中执行 `frpc.exe -c frpc.toml` 查看实时日志，排查后重新运行 `run.bat`。
 
 **下载 frpc 失败**：两端电脑需能访问 `github.com`，失败时按提示重试。
 
