@@ -38,14 +38,15 @@ curl -fsSL -o deploy.sh https://raw.githubusercontent.com/Xrotor-dev/frp-deploy/
 
 ## 安装客户端
 
-用 scp / SFTP 下载 `/root/<节点名称>/frp-clients-<节点名称>.zip`，解压后 `TARGET` 目录放到被访问的电脑，`VISITOR` 目录放到访问的电脑：
+用 scp / SFTP 下载 `/root/<节点名称>/frpc-<节点名称>.zip`，解压后 `TARGET` 目录放到被访问的电脑，`VISITOR` 目录放到访问的电脑：
 
 | 系统 | 安装 | 卸载 |
 |------|------|------|
 | Windows | 双击 `run.bat` | 双击 `uninstall.bat` |
 | Linux（systemd） | `sudo bash install.sh` | `sudo bash install.sh --uninstall` |
 
-- 安装脚本从 GitHub 下载与服务端同版本的 frpc 并校验 SHA256，设为开机自启：Windows 计划任务 `frpc-<节点名称>-target-autostart`、Linux 服务 `frpc-<节点名称>-target`（VISITOR 为 `-visitor`）
+- 安装脚本从 GitHub 下载与服务端同版本的 frpc 并校验 SHA256，设为开机自启：Windows 计划任务与 Linux 服务都名为 `frpc-<节点名称>-target`（VISITOR 为 `-visitor`）
+- 旧版本客户端包创建的计划任务（末尾带 `-autostart`）会在安装或卸载时自动删除
 - Windows 先把目录放到固定位置（如 `C:\frpc\<节点名称>-target`），安装后不要移动
 - 下载完成后删除服务器上的导出目录（含密钥）：`rm -rf /root/<节点名称>`
 
