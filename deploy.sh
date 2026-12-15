@@ -137,11 +137,10 @@ ask_secret() {
 
 ver_ge() { [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1)" == "$2" ]]; }
 
-# 节点名称与角色派生的名字（task_name / service_name TARGET|VISITOR）：
+# client_name TARGET|VISITOR：客户端的 Windows 计划任务与 Linux 服务名称（两者相同）；
 # 多台 VPS 的客户端、同一 VPS 的 TARGET 与 VISITOR 都可在同一台电脑上并存
-task_name()    { printf 'frpc-%s-%s-autostart' "$LABEL" "${1,,}"; }
-service_name() { printf 'frpc-%s-%s' "$LABEL" "${1,,}"; }
-zip_name()     { printf 'frp-clients-%s.zip' "$LABEL"; }
+client_name() { printf 'frpc-%s-%s' "$LABEL" "${1,,}"; }
+zip_name()    { printf 'frpc-%s.zip' "$LABEL"; }
 
 # label_clean 文本：转成只含字母、数字、点、连字符的节点名称
 label_clean() {
@@ -599,7 +598,7 @@ show_summary() {
     local web_desc='不启用'
     frame_open '配置摘要'
     if (( FRP_WEB )); then web_desc="TCP $FRP_WEB_PORT（用户 $FRP_WEB_USER）"; fi
-    printf '  节点名称     : %s（Windows 计划任务 %s 等 / Linux 服务 %s 等）\n' "$LABEL" "$(task_name TARGET)" "$(service_name TARGET)"
+    printf '  节点名称     : %s（客户端计划任务 / 服务名称：%s 等）\n' "$LABEL" "$(client_name TARGET)"
     printf '  公网 IPv4    : %s\n' "$SERVER_IP"
     printf '  frp 版本     : %s（GitHub 官方 Releases，SHA256 校验；客户端安装时同样从 GitHub 下载）\n' "$FRP_VERSION"
     printf '  frps         : TCP %s（强制 TLS）；WebUI：%s\n' "$FRPS_PORT" "$web_desc"
@@ -777,6 +776,8 @@ $TaskDesc = '@TASK_DESC@'
 $Version  = '@VERSION@'
 $Sha256   = @{ 'amd64' = '@SHA_WINDOWS_AMD64@'; 'arm64' = '@SHA_WINDOWS_ARM64@' }
 $Marker   = '由 deploy.sh 创建'
+# 旧版本使用的计划任务名称（末尾带 -autostart），安装或卸载时一并删除
+$LegacyName = $TaskName + '-autostart'
 
 function Wait-Close([int]$Code) {
     Write-Host ''
@@ -825,17 +826,29 @@ function Get-ExeVersion([string]$Path) {
     return $r.Output
 }
 
-# 删除本脚本创建的计划任务，并结束从本目录启动的 frpc；返回是否找到计划任务
-function Remove-FrpcTask {
-    $old = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
-    if ($null -ne $old) {
-        if ($old.Description -notlike ('*' + $Marker)) { throw ('已存在非本脚本创建的同名计划任务「' + $TaskName + '」，未修改。') }
-        Stop-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
-        Unregister-ScheduledTask -TaskName $TaskName -TaskPath '\' -Confirm:$false
+# 删除本脚本创建的计划任务（含旧版本名称 $LegacyName），并结束由它们及从本目录启动的 frpc；
+# -Report 时逐个显示删除的任务（旧版本名称的任务总是显示）。返回是否找到计划任务
+function Remove-FrpcTask([switch]$Report) {
+    $found = $false
+    foreach ($name in @($TaskName, $LegacyName)) {
+        $old = Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue
+        if ($null -eq $old) { continue }
+        if ($old.Description -notlike ('*' + $Marker)) {
+            if ($name -eq $TaskName) { throw ('已存在非本脚本创建的同名计划任务「' + $TaskName + '」，未修改。') }
+            continue
+        }
+        $oldExe = [string]$old.Actions[0].Execute
+        Stop-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $name -TaskPath '\' -Confirm:$false
+        if ($oldExe) {
+            Get-Process -Name 'frpc' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $oldExe } | Stop-Process -Force -ErrorAction SilentlyContinue
+        }
+        if ($Report -or $name -ne $TaskName) { Write-Host ('已删除计划任务：' + $name) -ForegroundColor Green }
+        $found = $true
     }
     Get-Process -Name 'frpc' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe } | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 1
-    return ($null -ne $old)
+    return $found
 }
 
 # 从 GitHub 官方 Releases 下载 frpc.exe 到 frpc-new.exe，并校验 SHA256 与版本
@@ -955,9 +968,7 @@ function Install-Frpc {
 }
 
 function Uninstall-Frpc {
-    if (Remove-FrpcTask) {
-        Write-Host ('已删除计划任务：' + $TaskName) -ForegroundColor Green
-    } else {
+    if (-not (Remove-FrpcTask -Report)) {
         Write-Host ('没有找到计划任务「' + $TaskName + '」。')
     }
     Write-Host '已结束从本目录启动的 frpc，现在可以删除本文件夹。'
@@ -1125,8 +1136,8 @@ EOF
 
 # client_doc TARGET|VISITOR：客户端目录中的 使用说明.txt
 client_doc() {
-    local role=$1 task service
-    task=$(task_name "$role"); service=$(service_name "$role")
+    local role=$1 name
+    name=$(client_name "$role")
     if [[ $role == TARGET ]]; then
         cat <<EOF
 frp 客户端 —— 被访问端（TARGET）
@@ -1153,14 +1164,14 @@ frp 版本：${FRP_VERSION}（安装时从 GitHub 官方 Releases 在线下载�
 1. 把整个文件夹放到固定位置，例如 C:\frpc\\${LABEL}-${role,,}（安装后不要移动或删除）。
 2. 双击 run.bat，在授权窗口中选择「是」。脚本会：
    - 从 github.com 下载 frpc.exe 并校验 SHA256（本目录已有同版本时跳过）；
-   - 创建开机自启计划任务「${task}」，以 LocalService 身份在后台运行。
+   - 创建开机自启计划任务「${name}」，以 LocalService 身份在后台运行。
 3. 移动文件夹或替换 frpc.toml / ca.crt 后，需重新运行 run.bat。
 卸载：双击 uninstall.bat，然后删除文件夹。
 
 【Linux（systemd）】
 1. 把整个文件夹复制到电脑上，在文件夹中执行：sudo bash install.sh
-   frpc 安装到 /opt/${service}，服务名称 ${service}.service。
-2. 查看状态：systemctl status ${service}    查看日志：journalctl -u ${service} -f
+   frpc 安装到 /opt/${name}，服务名称 ${name}.service。
+2. 查看状态：systemctl status ${name}    查看日志：journalctl -u ${name} -f
 卸载：sudo bash install.sh --uninstall
 
 注意事项：
@@ -1187,7 +1198,7 @@ build_frp_files() {
         if [[ $r == VISITOR ]] && (( FRP_VISITOR_PORT < 1024 )); then low=1; fi
         frpc_toml "$r" > "$d/frpc.toml"
         fill "$(tpl_install_ps1)" \
-            TASK_NAME "$(task_name "$r")" \
+            TASK_NAME "$(client_name "$r")" \
             TASK_DESC "frpc ${r}：服务器 ${LABEL}（${SERVER_IP}:${FRPS_PORT}），由 deploy.sh 创建" \
             VERSION "$FRP_VERSION" \
             SHA_WINDOWS_AMD64 "${CLIENT_SHA[windows_amd64]-}" \
@@ -1196,7 +1207,7 @@ build_frp_files() {
         tpl_run_bat | win_text "$d/run.bat"
         tpl_uninstall_bat | win_text "$d/uninstall.bat"
         fill "$(tpl_install_sh)" \
-            ROLE "$r" VERSION "$FRP_VERSION" SERVICE "$(service_name "$r")" LOW_PORT "$low" \
+            ROLE "$r" VERSION "$FRP_VERSION" SERVICE "$(client_name "$r")" LOW_PORT "$low" \
             DESC "frpc ${r} for ${LABEL} (${SERVER_IP}:${FRPS_PORT}) (deploy.sh)" \
             SHA_LINUX_AMD64 "${CLIENT_SHA[linux_amd64]-}" \
             SHA_LINUX_ARM64 "${CLIENT_SHA[linux_arm64]-}" \
@@ -1355,6 +1366,8 @@ export_clients() {
     make_zip "$WORK/frp/stage/clients" "$tmp" || die '生成客户端包失败。'
     chmod 600 "$tmp"
     mv -f -- "$tmp" "$out"
+    # 旧版本的客户端包名称；其中是旧密钥，删除以免误用
+    rm -f -- "$EXPORT_ROOT/frp-clients-$LABEL.zip"
     ok "已导出：$out"
 }
 
@@ -1382,9 +1395,9 @@ write_summary_file() {
         printf '  %d. 用 scp / SFTP / WinSCP 下载 %s/%s。\n' "$((n++))" "$EXPORT_ROOT" "$(zip_name)"
         printf '  %d. 解压后，TARGET 目录放到被访问的电脑，VISITOR 目录放到访问的电脑：\n' "$((n++))"
         printf '       Windows : 双击 run.bat（从 GitHub 下载 frpc.exe，创建开机自启计划任务 %s / %s）\n' \
-            "$(task_name TARGET)" "$(task_name VISITOR)"
+            "$(client_name TARGET)" "$(client_name VISITOR)"
         printf '       Linux   : sudo bash install.sh（从 GitHub 下载 frpc，安装为服务 %s / %s）\n' \
-            "$(service_name TARGET)" "$(service_name VISITOR)"
+            "$(client_name TARGET)" "$(client_name VISITOR)"
         printf '     两端电脑安装时都需要能访问 github.com。\n'
         printf '  %d. 在访问端连接 127.0.0.1:%s（远程桌面「计算机」填 127.0.0.1:%s）。\n' "$((n++))" "$FRP_VISITOR_PORT" "$FRP_VISITOR_PORT"
         printf '  %d. %s 含密钥，下载后删除：rm -rf %s\n' "$((n++))" "$EXPORT_ROOT" "$EXPORT_ROOT"
@@ -1456,13 +1469,15 @@ self_test() {
             [[ -s $WORK/frp/stage/clients/$r/$f ]] || die "自检异常：缺少 $r/$f"
         done
         bash -n "$WORK/frp/stage/clients/$r/install.sh" || die "自检异常：$r/install.sh 语法错误。"
-        grep -qF "\$TaskName = 'frpc-test-server-${r,,}-autostart'" "$WORK/frp/stage/clients/$r/install-task.ps1" \
+        grep -qF "\$LegacyName = \$TaskName + '-autostart'" "$WORK/frp/stage/clients/$r/install-task.ps1" \
+            || die "自检异常：$r/install-task.ps1 缺少旧任务清理。"
+        grep -qF "\$TaskName = 'frpc-test-server-${r,,}'" "$WORK/frp/stage/clients/$r/install-task.ps1" \
             || die "自检异常：$r/install-task.ps1 计划任务名称不正确。"
         grep -qF "'amd64' = '${CLIENT_SHA[windows_amd64]}'" "$WORK/frp/stage/clients/$r/install-task.ps1" \
             || die "自检异常：$r/install-task.ps1 缺少 SHA256。"
         grep -qF "SERVICE='frpc-test-server-${r,,}'" "$WORK/frp/stage/clients/$r/install.sh" \
             || die "自检异常：$r/install.sh 服务名称不正确。"
-        grep -qF "frpc-test-server-${r,,}-autostart" "$WORK/frp/stage/clients/$r/使用说明.txt" \
+        grep -qF "计划任务「frpc-test-server-${r,,}」" "$WORK/frp/stage/clients/$r/使用说明.txt" \
             || die "自检异常：$r/使用说明.txt 未写入计划任务名称。"
         grep -qF "C:\\frpc\\test-server-${r,,}" "$WORK/frp/stage/clients/$r/使用说明.txt" \
             || die "自检异常：$r/使用说明.txt 中的 Windows 路径不正确。"
