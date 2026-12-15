@@ -153,7 +153,7 @@ label_clean() {
 
 label_valid() { [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,38}[A-Za-z0-9])?$ ]]; }
 
-# export_dir_free 节点名称 [上级目录]：<上级目录>/<节点名称>（默认 /root）不存在，或是本脚本先前创建的导出目录
+# export_dir_free 节点名称 [上级目录]：<上级目录>/<节点名称>（默认 /root）不存在，或是本脚本创建的导出目录
 export_dir_free() {
     local d=${2:-/root}/$1
     [[ ! -e $d && ! -L $d ]] || [[ -d $d && ! -L $d && -f $d/$EXPORT_MARK ]]
@@ -171,7 +171,7 @@ PY
 }
 
 # ------------------------------------------------------------------ 端口 ----
-# port_busy 端口：本机是否已有其它程序监听该 TCP 端口（先前部署的 frps 除外，重新部署时会重启它）
+# port_busy 端口：本机是否已有其它程序监听该 TCP 端口（本脚本部署的 frps 除外，重新部署时会重启它）
 port_busy() {
     local out
     out=$(ss -H -ltnp "sport = :$1" 2>/dev/null || true)
@@ -239,7 +239,7 @@ ufw_ports_text() {
     printf '%s' "$t"
 }
 
-# 删除本脚本先前添加的 UFW 规则（按注释识别；UFW 未启用时同样有效）。输出删除的条数
+# 删除本脚本添加的 UFW 规则（按注释识别；UFW 未启用时同样有效）。输出删除的条数
 ufw_remove_ours() {
     local rule n=0
     if ! command -v ufw >/dev/null 2>&1; then printf '0'; return 0; fi
@@ -249,7 +249,7 @@ ufw_remove_ours() {
     printf '%s' "$n"
 }
 
-# UFW 已启用时放行 frps 的端口；先删除本脚本以前添加的规则，端口变化后不留旧规则
+# UFW 已启用时放行 frps 的端口；先删除本脚本添加的规则，只保留本次的端口
 setup_ufw() {
     local p
     if ! ufw_active; then return 0; fi
@@ -447,8 +447,8 @@ detect_existing() {
         grep -qF "$UNIT_DESC" "$unit" \
             || die "已存在其它来源的 $unit，为避免冲突，本脚本不覆盖。"
         EXISTING=1
-        warn '检测到本脚本先前部署的 frps。'
-        warn '重新部署会生成新的密钥与证书并覆盖 /etc/frp，旧的客户端包将失效，两端需改用新导出的客户端包。'
+        warn '本机已有本脚本部署的 frps。'
+        warn '重新部署会生成新的密钥与证书并覆盖 /etc/frp，两端需改用本次导出的客户端包。'
         yesno '继续重新部署？' y || die '已取消，系统未修改。'
     elif [[ -e /usr/local/bin/frps || -e /etc/frp ]]; then
         warn '检测到 /usr/local/bin/frps 或 /etc/frp（不是本脚本的服务），继续将覆盖它们。'
@@ -481,7 +481,7 @@ collect_label() {
         break
     done
     EXPORT_ROOT=/root/$LABEL
-    if [[ -d $EXPORT_ROOT ]]; then note "导出目录 $EXPORT_ROOT 已存在（先前部署），同名文件将被覆盖。"; fi
+    if [[ -d $EXPORT_ROOT ]]; then note "导出目录 $EXPORT_ROOT 已存在，同名文件将被覆盖。"; fi
 }
 
 collect_ip() {
@@ -604,7 +604,7 @@ show_summary() {
     printf '  frps         : TCP %s（强制 TLS）；WebUI：%s\n' "$FRPS_PORT" "$web_desc"
     printf '  中转         : TARGET 本机 TCP %s ⇄ VPS（STCP，不打洞）⇄ VISITOR 本机 127.0.0.1:%s\n' "$FRP_TARGET_PORT" "$FRP_VISITOR_PORT"
     printf '  证书         : %s 天；密钥：%s\n' "$FRP_CERT_DAYS" "$KEYS_DESC"
-    if (( EXISTING )); then printf '  重新部署     : 覆盖现有 frps 配置，旧客户端包失效\n'; fi
+    if (( EXISTING )); then printf '  重新部署     : 覆盖现有 frps 配置，两端需改用本次导出的客户端包\n'; fi
     frame_close
     printf '\n'
     firewall_text
@@ -776,8 +776,6 @@ $TaskDesc = '@TASK_DESC@'
 $Version  = '@VERSION@'
 $Sha256   = @{ 'amd64' = '@SHA_WINDOWS_AMD64@'; 'arm64' = '@SHA_WINDOWS_ARM64@' }
 $Marker   = '由 deploy.sh 创建'
-# 旧版本使用的计划任务名称（末尾带 -autostart），安装或卸载时一并删除
-$LegacyName = $TaskName + '-autostart'
 
 function Wait-Close([int]$Code) {
     Write-Host ''
@@ -826,29 +824,17 @@ function Get-ExeVersion([string]$Path) {
     return $r.Output
 }
 
-# 删除本脚本创建的计划任务（含旧版本名称 $LegacyName），并结束由它们及从本目录启动的 frpc；
-# -Report 时逐个显示删除的任务（旧版本名称的任务总是显示）。返回是否找到计划任务
-function Remove-FrpcTask([switch]$Report) {
-    $found = $false
-    foreach ($name in @($TaskName, $LegacyName)) {
-        $old = Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue
-        if ($null -eq $old) { continue }
-        if ($old.Description -notlike ('*' + $Marker)) {
-            if ($name -eq $TaskName) { throw ('已存在非本脚本创建的同名计划任务「' + $TaskName + '」，未修改。') }
-            continue
-        }
-        $oldExe = [string]$old.Actions[0].Execute
-        Stop-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue
-        Unregister-ScheduledTask -TaskName $name -TaskPath '\' -Confirm:$false
-        if ($oldExe) {
-            Get-Process -Name 'frpc' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $oldExe } | Stop-Process -Force -ErrorAction SilentlyContinue
-        }
-        if ($Report -or $name -ne $TaskName) { Write-Host ('已删除计划任务：' + $name) -ForegroundColor Green }
-        $found = $true
+# 删除本脚本创建的计划任务，并结束从本目录启动的 frpc；返回是否找到计划任务
+function Remove-FrpcTask {
+    $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
+    if ($null -ne $existing) {
+        if ($existing.Description -notlike ('*' + $Marker)) { throw ('已存在非本脚本创建的同名计划任务「' + $TaskName + '」，未修改。') }
+        Stop-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $TaskName -TaskPath '\' -Confirm:$false
     }
     Get-Process -Name 'frpc' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe } | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 1
-    return $found
+    return ($null -ne $existing)
 }
 
 # 从 GitHub 官方 Releases 下载 frpc.exe 到 frpc-new.exe，并校验 SHA256 与版本
@@ -968,7 +954,9 @@ function Install-Frpc {
 }
 
 function Uninstall-Frpc {
-    if (-not (Remove-FrpcTask -Report)) {
+    if (Remove-FrpcTask) {
+        Write-Host ('已删除计划任务：' + $TaskName) -ForegroundColor Green
+    } else {
         Write-Host ('没有找到计划任务「' + $TaskName + '」。')
     }
     Write-Host '已结束从本目录启动的 frpc，现在可以删除本文件夹。'
@@ -1366,8 +1354,6 @@ export_clients() {
     make_zip "$WORK/frp/stage/clients" "$tmp" || die '生成客户端包失败。'
     chmod 600 "$tmp"
     mv -f -- "$tmp" "$out"
-    # 旧版本的客户端包名称；其中是旧密钥，删除以免误用
-    rm -f -- "$EXPORT_ROOT/frp-clients-$LABEL.zip"
     ok "已导出：$out"
 }
 
@@ -1405,14 +1391,6 @@ write_summary_file() {
     chmod 600 "$f"
 }
 
-# 旧版本使用固定的导出目录 /root/frp-export，提示删除（其中的密钥已失效或不再需要）
-legacy_export_note() {
-    if [[ -d /root/frp-export && ! -f /root/frp-export/$EXPORT_MARK ]]; then
-        note '旧版本的导出目录 /root/frp-export 已不再使用（含旧密钥），不需要时请删除：rm -rf /root/frp-export'
-    fi
-    return 0
-}
-
 # ----------------------------------------------------------------- 卸载 ----
 uninstall() {
     local unit=/etc/systemd/system/frps.service
@@ -1433,7 +1411,6 @@ uninstall() {
         [[ -f $m ]] || continue
         note "导出目录 ${m%/*} 仍在（含密钥），不需要时请删除：rm -rf ${m%/*}"
     done
-    legacy_export_note
     note '两端客户端请各自卸载：Windows 运行 uninstall.bat；Linux 执行 sudo bash install.sh --uninstall。'
 }
 
@@ -1469,8 +1446,6 @@ self_test() {
             [[ -s $WORK/frp/stage/clients/$r/$f ]] || die "自检异常：缺少 $r/$f"
         done
         bash -n "$WORK/frp/stage/clients/$r/install.sh" || die "自检异常：$r/install.sh 语法错误。"
-        grep -qF "\$LegacyName = \$TaskName + '-autostart'" "$WORK/frp/stage/clients/$r/install-task.ps1" \
-            || die "自检异常：$r/install-task.ps1 缺少旧任务清理。"
         grep -qF "\$TaskName = 'frpc-test-server-${r,,}'" "$WORK/frp/stage/clients/$r/install-task.ps1" \
             || die "自检异常：$r/install-task.ps1 计划任务名称不正确。"
         grep -qF "'amd64' = '${CLIENT_SHA[windows_amd64]}'" "$WORK/frp/stage/clients/$r/install-task.ps1" \
@@ -1619,7 +1594,6 @@ main() {
     frame_open '部署完成' "$GREEN$BOLD"
     tail -n +3 "$EXPORT_ROOT/部署摘要.txt"
     frame_close "$GREEN$BOLD"
-    legacy_export_note
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

@@ -46,7 +46,6 @@ curl -fsSL -o deploy.sh https://raw.githubusercontent.com/Xrotor-dev/frp-deploy/
 | Linux（systemd） | `sudo bash install.sh` | `sudo bash install.sh --uninstall` |
 
 - 安装脚本从 GitHub 下载与服务端同版本的 frpc 并校验 SHA256，设为开机自启：Windows 计划任务与 Linux 服务都名为 `frpc-<节点名称>-target`（VISITOR 为 `-visitor`）
-- 旧版本客户端包创建的计划任务（末尾带 `-autostart`）会在安装或卸载时自动删除
 - Windows 先把目录放到固定位置（如 `C:\frpc\<节点名称>-target`），安装后不要移动
 - 下载完成后删除服务器上的导出目录（含密钥）：`rm -rf /root/<节点名称>`
 
@@ -56,7 +55,7 @@ curl -fsSL -o deploy.sh https://raw.githubusercontent.com/Xrotor-dev/frp-deploy/
 
 | 命令 | 说明 |
 |------|------|
-| `bash deploy.sh` | 重新部署 / 升级 frp（生成新密钥，两端需安装新导出的客户端包） |
+| `bash deploy.sh` | 重新部署 / 升级 frp（生成新密钥，两端需安装本次导出的客户端包） |
 | `bash deploy.sh --uninstall` | 卸载 frps |
 | `bash deploy.sh --self-test` | 只在临时目录生成配置并自检，不修改系统 |
 | `journalctl -u frps -f` | VPS 日志 |
